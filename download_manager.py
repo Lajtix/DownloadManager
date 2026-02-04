@@ -1,99 +1,95 @@
 from multiprocessing import Process, Queue
-from urllib.parse import urlparse, unquote
 from tqdm import tqdm
 import glob
 import requests
 import os
 import time
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class AppConfig:
+    DOWNLOAD_DIR: str = "downloads"
+    ERR_MAX_RETRIES: int = 3
+    R_HEADERS = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    CHUNK_SIZE = 1024 * 1024
+
+config = AppConfig()
+
+
 class DownloadWorker(Process):
     def __init__(self, worker_id, task_q, status_q):
         super().__init__()
         self.worker_id = worker_id
         self.task_q = task_q
         self.status_q = status_q
-        self.headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        }
+        self.config = config
+        self.headers = self.config.R_HEADERS
 
     def run(self):
-        error_counter = 0
         while True:
             try:
                 url = self.task_q.get()
                 if url == "STOP":
                     break
-
                 self.download_file(url)
-
             except Exception as e:
                 self.status_q.put(("ERROR", self.worker_id, str(e), None))
                 break
-
         self.status_q.put(("DONE", self.worker_id, None, None))
+
 
     def download_file(self, url):
         attempt = 0
-        max_retries = 3
         downloaded = False
-
-        url_filename = os.path.basename(url)
-        search_pattern = os.path.join("downloads", f"*{url_filename}")
+        file_mode = None
         resume_byte_pos = 0
-        file_mode = "wb"
 
+        #Look if there isn't already file with this name
+        url_filename = os.path.basename(url)
+        search_pattern = os.path.join(self.config.DOWNLOAD_DIR, f"*{url_filename}")
         found_files = glob.glob(search_pattern)
+
 
         if found_files:
             final_path = found_files[0]
             resume_byte_pos = os.path.getsize(final_path)
-            #print("gg")
-            if resume_byte_pos > 0:
-                self.headers['Range'] = f"bytes={resume_byte_pos}-"
-                file_mode = 'ab'
         else:
             new_filename = f"{self.worker_id}_{url_filename}"
-            final_path = os.path.join("downloads", new_filename)
-
+            final_path = os.path.join(self.config.DOWNLOAD_DIR, new_filename)
 
         try:
-            self.headers['Range'] = f"bytes=0-"
-            head_resp = requests.head(url, headers=self.headers)
+            head_resp = requests.head(url, headers=self.headers, )
             remote_size = int(head_resp.headers.get('content-length', 0))
             if remote_size > 0 and resume_byte_pos == remote_size:
                 return 0
             else:
                 self.headers['Range'] = f"bytes={resume_byte_pos}-"
+
         except Exception as e:
-            print(f"[Worker {self.worker_id}] HEAD failed, falling back to GET. Error: {e}")
-        while attempt < max_retries and not downloaded:
+            self.status_q.put(("ERROR, HEAD failed", self.worker_id, "CLOSED", None))
+
+        while attempt < self.config.ERR_MAX_RETRIES and not downloaded:
             try:
                 resp = requests.get(url, headers=self.headers, stream=True)
                 resp.raise_for_status()
                 total_resp_size = int(resp.headers.get('content-length', 0))
-
-                if total_resp_size  > 0 and resume_byte_pos == total_resp_size :
-                    return 0
-                #print(f"TOtal resp size: {total_resp_size}")
                 total_size = None
+
                 if resp.status_code == 200:
-                    #print("UJO")
                     resume_byte_pos = 0
                     file_mode = "wb"
                     total_size = total_resp_size
                 elif resp.status_code == 206:
-                    #print("ANGREST")
                     file_mode = "ab"
                     total_size = resume_byte_pos + total_resp_size
 
-
-
                 self.status_q.put(("INIT", self.worker_id, total_size, resume_byte_pos))
-                #print(f"FILENAME: {filename}")
-                #print("ROJAL")
+
                 with open(f"{final_path}", file_mode) as f:
-                    #print("AJALA")
-                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    for chunk in resp.iter_content(self.config.CHUNK_SIZE):
                         if chunk:
                             f.write(chunk)
                             self.status_q.put(("UPDATE", self.worker_id, len(chunk), None))
@@ -101,10 +97,10 @@ class DownloadWorker(Process):
 
             except Exception as e:
                 attempt += 1
-                msg = f"Err ({attempt}/{max_retries}): {e} Waiting...."
+                msg = f"Err ({attempt}/{self.config.ERR_MAX_RETRIES}): Waiting...."
                 self.status_q.put(("LOG", self.worker_id, msg, None))
 
-                if attempt == max_retries:
+                if attempt == self.config.ERR_MAX_RETRIES:
                     self.status_q.put(("ERROR", self.worker_id, "CLOSED", None))
                 else:
                     time.sleep(2)
@@ -121,6 +117,7 @@ class DownloadManager:
             worker = DownloadWorker(worker_id, self.task_q, self.status_q)
             worker.start()
             self.workers_list.append(worker)
+
     def add_url(self, url):
         self.task_q.put(url)
 
@@ -152,22 +149,25 @@ class DownloadManager:
                     bar.reset(total=data)
                     bar.update(resume_byte_pos)
                     bar.set_description(f"Worker {worker_id} downloading....")
+
                 elif msg_type == "UPDATE":
                     bar.update(data)
+
                 elif msg_type == "DONE":
                     bar.set_description(f"Worker {worker_id} (DONE)")
                     bar.refresh()
                     finished_workers_count += 1
+
                 elif msg_type == "ERROR":
                     bar.set_description(f"Worker {worker_id} !ERROR! {data})")
-                    #bar.refresh()
-                    #finished_workers_count += 1
+
                 elif msg_type == "LOG":
                     bar.set_description(f"Worker {worker_id} #LOG# {data}")
                     bar.refresh()
             except Exception as e:
                 pass
 
+        #End work
         for bar in bars:
             bar.close()
 
